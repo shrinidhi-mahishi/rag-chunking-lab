@@ -140,7 +140,8 @@ def compare_all(
         ],
         "sample_queries": DEFAULT_QUERIES,
         "takeaway": (
-            "No single chunker wins everywhere: structure-aware (markdown/paragraph) often keeps "
-            "policy facts intact; fixed/sliding windows help dense prose; recursive is a strong default."
+            "No single chunker wins everywhere: title-based / markdown often keep section facts intact; "
+            "semantic chunking follows topic shifts; fixed/sliding windows help dense prose; "
+            "recursive remains a strong default — measure on your corpus."
         ),
     }

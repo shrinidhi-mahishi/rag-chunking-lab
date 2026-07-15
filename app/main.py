@@ -14,8 +14,8 @@ STATIC = Path(__file__).resolve().parent / "static"
 
 app = FastAPI(
     title="RAG Chunking Lab",
-    description="Compare chunking strategies for RAG: fixed, sentence, recursive, markdown, paragraph, sliding words.",
-    version="0.1.0",
+    description="Compare chunking strategies for RAG: fixed, sentence, recursive, markdown, paragraph, sliding words, semantic, title-based.",
+    version="0.2.0",
 )
 
 
@@ -47,6 +47,8 @@ def strategies():
             "recursive": "Recursive separator split (LangChain-style)",
             "markdown_headers": "One chunk per ## section",
             "paragraph": "Blank-line paragraphs, merged to a max size",
+            "semantic": "Merge sentences until TF-IDF similarity drops (topic shift)",
+            "title_based": "Chunk under detected titles; prefix each chunk with Title:",
         },
     }
 

@@ -8,6 +8,9 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Callable
 
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
 
 @dataclass
 class Chunk:
@@ -285,6 +288,305 @@ def paragraph_chunks(text: str, max_chars: int = 320) -> list[Chunk]:
     return chunks
 
 
+def _sentence_spans(text: str) -> list[tuple[str, int, int]]:
+    parts = re.split(r"(?<=[.!?])\s+", text.strip())
+    sents = [p.strip() for p in parts if p.strip()]
+    cursor = 0
+    spans: list[tuple[str, int, int]] = []
+    for s in sents:
+        idx = text.find(s, cursor)
+        if idx < 0:
+            idx = cursor
+        spans.append((s, idx, idx + len(s)))
+        cursor = idx + len(s)
+    return spans
+
+
+def _jaccard(a: str, b: str) -> float:
+    ta = {t for t in re.findall(r"[a-z0-9$%]+", a.lower()) if len(t) > 2}
+    tb = {t for t in re.findall(r"[a-z0-9$%]+", b.lower()) if len(t) > 2}
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def _semantic_pack_region(
+    spans: list[tuple[str, int, int]],
+    similarity_threshold: float | None,
+    max_chars: int,
+    min_sentences: int,
+    max_sentences: int,
+    id_prefix: str,
+) -> list[Chunk]:
+    if not spans:
+        return []
+    sentences = [s for s, _, _ in spans]
+    if len(spans) == 1:
+        s, a, b = spans[0]
+        return [
+            Chunk(
+                id=f"{id_prefix}-0",
+                text=s,
+                start=a,
+                end=b,
+                strategy="semantic",
+                meta={"n_sentences": 1, "break_reason": "eof"},
+            )
+        ]
+
+    vec = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), min_df=1)
+    try:
+        dense = vec.fit_transform(sentences).toarray()
+    except ValueError:
+        dense = None
+
+    def pair_sim(i: int, j: int) -> float:
+        jac = _jaccard(sentences[i], sentences[j])
+        if dense is None:
+            return jac
+        cos = float(cosine_similarity(dense[i : i + 1], dense[j : j + 1])[0, 0])
+        return 0.6 * cos + 0.4 * jac
+
+    adjacent = [pair_sim(i, i + 1) for i in range(len(spans) - 1)]
+    # If embeddings are near-orthogonal (common on short factual lines), pack by size only
+    low_signal = (sum(adjacent) / max(len(adjacent), 1)) < 0.08
+    if similarity_threshold is None:
+        if low_signal:
+            similarity_threshold = -1.0  # disable topic breaks; use max_sentences/max_chars
+        else:
+            ordered = sorted(adjacent)
+            similarity_threshold = ordered[max(0, int(0.35 * (len(ordered) - 1)))]
+            similarity_threshold = float(max(0.05, similarity_threshold))
+
+    chunks: list[Chunk] = []
+    start_i = 0
+    n = 0
+
+    def flush(end_i: int, reason: str, sim: float | None = None) -> None:
+        nonlocal start_i, n
+        group = spans[start_i : end_i + 1]
+        if not group:
+            return
+        body = " ".join(s for s, _, _ in group)
+        chunks.append(
+            Chunk(
+                id=f"{id_prefix}-{n}",
+                text=body,
+                start=group[0][1],
+                end=group[-1][2],
+                strategy="semantic",
+                meta={
+                    "similarity_threshold": round(similarity_threshold, 3),
+                    "max_chars": max_chars,
+                    "n_sentences": len(group),
+                    "break_reason": reason,
+                    "break_similarity": None if sim is None else round(sim, 3),
+                    "low_signal_pack": low_signal,
+                },
+            )
+        )
+        n += 1
+        start_i = end_i + 1
+
+    for i in range(len(spans) - 1):
+        n_in_chunk = i - start_i + 1
+        current = " ".join(s for s, _, _ in spans[start_i : i + 1])
+        would = current + " " + spans[i + 1][0]
+        sims_to_chunk = [pair_sim(k, i + 1) for k in range(start_i, i + 1)]
+        sim = sum(sims_to_chunk) / len(sims_to_chunk)
+
+        if n_in_chunk >= max_sentences:
+            flush(i, "max_sentences", sim)
+            continue
+        if len(would) > max_chars and n_in_chunk >= min_sentences:
+            flush(i, "max_chars", sim)
+            continue
+        if sim < similarity_threshold and n_in_chunk >= min_sentences:
+            flush(i, "topic_shift", sim)
+            continue
+
+    if start_i < len(spans):
+        flush(len(spans) - 1, "eof")
+    return chunks
+
+
+def semantic_chunking(
+    text: str,
+    similarity_threshold: float | None = None,
+    max_chars: int = 480,
+    min_sentences: int = 2,
+    max_sentences: int = 4,
+) -> list[Chunk]:
+    """
+    Semantic chunking with hard breaks on markdown headers, then similarity packing
+    inside each section.
+
+    Similarity = 0.6 * TF-IDF cosine + 0.4 * Jaccard. If the section has low embedding
+    signal, falls back to max_sentences / max_chars packing (still useful on short docs).
+    """
+    # Split on markdown headers as hard semantic boundaries
+    parts = re.split(r"(?=^#{1,3}\s+)", text, flags=re.M)
+    regions = [p for p in parts if p.strip()]
+    if not regions:
+        regions = [text]
+
+    chunks: list[Chunk] = []
+    for r_i, region in enumerate(regions):
+        # strip heading marker for sentence split but keep heading text
+        region_body = re.sub(r"^#{1,3}\s+", "", region, count=1, flags=re.M)
+        spans = _sentence_spans(region_body)
+        # remap offsets into original `text`
+        base = text.find(region_body.strip()[:40])
+        if base < 0:
+            base = text.find(region[:40]) if region else 0
+            base = max(base, 0)
+        remapped = []
+        for s, a, b in spans:
+            remapped.append((s, base + a, base + b))
+        packed = _semantic_pack_region(
+            remapped or _sentence_spans(region),
+            similarity_threshold=similarity_threshold,
+            max_chars=max_chars,
+            min_sentences=min_sentences,
+            max_sentences=max_sentences,
+            id_prefix=f"semantic-r{r_i}",
+        )
+        chunks.extend(packed)
+
+    # re-index ids
+    for i, c in enumerate(chunks):
+        c.id = f"semantic-{i}"
+    return chunks
+
+
+_TITLE_MD = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+_TITLE_NUMBERED = re.compile(r"^(\d+[\.)]\s+|[A-Z]\.\s+)(.+?)\s*$")
+_TITLE_UNDERLINE = re.compile(r"^(?:=+|-+)\s*$")
+
+
+def _is_title_line(line: str, next_line: str | None = None) -> bool:
+    s = line.strip()
+    if not s or len(s) > 80:
+        return False
+    if _TITLE_MD.match(s):
+        return True
+    if _TITLE_NUMBERED.match(s) and not s.endswith("."):
+        return True
+    # Title Case / short heading without terminal period
+    if (
+        not s.endswith((".", "?", "!", ":"))
+        and 1 <= len(s.split()) <= 8
+        and s[0].isupper()
+        and sum(1 for w in s.split() if w[:1].isupper()) >= max(1, len(s.split()) // 2)
+    ):
+        # avoid treating normal sentences as titles
+        if s.lower().startswith(("the ", "a ", "an ", "there ", "this ", "northstar ", "helios ")):
+            return False
+        return True
+    # Setext-style: line followed by === or ---
+    if next_line and _TITLE_UNDERLINE.match(next_line.strip()) and s[0].isupper():
+        return True
+    return False
+
+
+def title_based_chunking(text: str, include_title_prefix: bool = True) -> list[Chunk]:
+    """
+    Title-based chunking: detect heading/title lines, attach each title to its body.
+
+    Broader than markdown_headers — also catches numbered titles and short Title-Case
+    headings. Each chunk is prefixed with the title for retrieval context.
+    """
+    lines = text.splitlines(keepends=True)
+    sections: list[tuple[str, list[str], int]] = []
+    title = "Document"
+    body: list[str] = []
+    section_start = 0
+    offset = 0
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+        nxt = lines[i + 1] if i + 1 < len(lines) else None
+        stripped = line.strip()
+
+        # Setext underline title (Title\\n===)
+        if (
+            nxt
+            and stripped
+            and stripped[0].isupper()
+            and _TITLE_UNDERLINE.match(nxt.strip())
+        ):
+            if body or title != "Document":
+                sections.append((title, body, section_start))
+            title = stripped
+            body = []
+            section_start = offset
+            offset += len(line) + len(nxt)
+            i += 2
+            continue
+
+        md = _TITLE_MD.match(stripped)
+        num = _TITLE_NUMBERED.match(stripped)
+        is_heading = bool(md) or bool(num) or _is_title_line(stripped)
+
+        if is_heading and stripped:
+            if md:
+                new_title = md.group(2).strip()
+            elif num:
+                new_title = num.group(2).strip()
+            else:
+                new_title = stripped
+            if body or title != "Document":
+                sections.append((title, body, section_start))
+            title = new_title
+            body = []
+            section_start = offset
+            offset += len(line)
+            i += 1
+            continue
+
+        body.append(line)
+        offset += len(line)
+        i += 1
+
+    sections.append((title, body, section_start))
+
+    # Promote empty leading H1/title to a document title prefix on following sections
+    doc_title = None
+    if sections and not "".join(sections[0][1]).strip() and sections[0][0] != "Document":
+        doc_title = sections[0][0]
+        sections = sections[1:]
+
+    chunks: list[Chunk] = []
+    for n, (tit, body_lines, st) in enumerate(sections):
+        body_text = "".join(body_lines).strip()
+        if not body_text and tit == "Document":
+            continue
+        if not body_text:
+            continue
+        display_title = f"{doc_title} / {tit}" if doc_title else tit
+        piece = (
+            f"Title: {display_title}\n\n{body_text}".strip()
+            if include_title_prefix
+            else body_text
+        )
+        chunks.append(
+            Chunk(
+                id=f"title-{n}",
+                text=piece,
+                start=st,
+                end=st + max(len("".join(body_lines)), 1),
+                strategy="title_based",
+                meta={
+                    "title": tit,
+                    "doc_title": doc_title,
+                    "include_title_prefix": include_title_prefix,
+                },
+            )
+        )
+    return chunks
+
+
 STRATEGIES: dict[str, Callable[..., list[Chunk]]] = {
     "fixed_size": fixed_size,
     "sliding_words": sliding_window_words,
@@ -292,6 +594,8 @@ STRATEGIES: dict[str, Callable[..., list[Chunk]]] = {
     "recursive": recursive_separators,
     "markdown_headers": markdown_headers,
     "paragraph": paragraph_chunks,
+    "semantic": semantic_chunking,
+    "title_based": title_based_chunking,
 }
 
 
