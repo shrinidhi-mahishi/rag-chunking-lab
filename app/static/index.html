@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RAG Chunking Lab</title>
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=IBM+Plex+Sans:wght@400;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f4f1eb;
+      --ink: #14110f;
+      --muted: #6b645c;
+      --panel: #fffcf7;
+      --line: #e2d9cc;
+      --accent: #0f766e;
+      --accent2: #b45309;
+      --good: #047857;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "IBM Plex Sans", sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(ellipse 70% 45% at 0% 0%, #99f6e455, transparent 50%),
+        radial-gradient(ellipse 50% 40% at 100% 0%, #fdba7444, transparent 45%),
+        var(--bg);
+      min-height: 100vh;
+    }
+    header { max-width: 1100px; margin: 0 auto; padding: 2.4rem 1.5rem 1rem; }
+    h1 {
+      font-family: Syne, sans-serif;
+      font-size: clamp(2rem, 4.5vw, 2.8rem);
+      margin: 0;
+      letter-spacing: -0.03em;
+    }
+    .tag { color: var(--muted); max-width: 46rem; line-height: 1.5; margin-top: 0.55rem; }
+    main { max-width: 1100px; margin: 0 auto; padding: 0 1.5rem 3rem; display: grid; gap: 1rem; }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 1.1rem;
+    }
+    h2 { margin: 0 0 0.7rem; font-size: 1rem; font-family: Syne, sans-serif; }
+    .row { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: end; margin-bottom: 0.7rem; }
+    label { font-size: 0.8rem; color: var(--muted); display: grid; gap: 0.25rem; }
+    select, input, textarea {
+      border: 1px solid var(--line); border-radius: 8px; padding: 0.5rem 0.65rem;
+      font: inherit; background: #fff; min-width: 12rem;
+    }
+    textarea { width: 100%; min-height: 72px; }
+    button {
+      background: var(--accent); color: #fff; border: none; border-radius: 8px;
+      padding: 0.55rem 1rem; font-weight: 600; cursor: pointer; font: inherit;
+    }
+    button.secondary { background: #e7e0d6; color: var(--ink); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 0.45rem 0.35rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .pill {
+      display: inline-block; font-family: "IBM Plex Mono", monospace; font-size: 0.72rem;
+      padding: 0.12rem 0.4rem; border-radius: 999px; background: #ecfdf5; color: var(--good);
+    }
+    .pill.miss { background: #fff7ed; color: var(--accent2); }
+    .chunks { display: grid; gap: 0.55rem; max-height: 360px; overflow: auto; }
+    .chunk {
+      border-left: 3px solid var(--accent);
+      padding: 0.45rem 0.65rem;
+      background: #f8f4ec;
+      border-radius: 0 8px 8px 0;
+      font-size: 0.88rem;
+      line-height: 1.4;
+    }
+    .chunk .meta { font-family: "IBM Plex Mono", monospace; font-size: 0.72rem; color: var(--muted); margin-bottom: 0.25rem; }
+    .grid2 { display: grid; gap: 1rem; }
+    @media (min-width: 960px) { .grid2 { grid-template-columns: 1.1fr 0.9fr; } }
+    .note { font-size: 0.88rem; color: var(--muted); line-height: 1.45; margin-top: 0.6rem; }
+    pre {
+      white-space: pre-wrap; font-family: "IBM Plex Mono", monospace; font-size: 0.75rem;
+      background: #f0ebe3; padding: 0.75rem; border-radius: 8px; max-height: 220px; overflow: auto;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>RAG Chunking Lab</h1>
+    <p class="tag">
+      Same document, six chunking strategies, one retrieval head. Compare how fixed windows,
+      sentences, recursive splits, markdown sections, paragraphs, and sliding words change what RAG finds.
+    </p>
+  </header>
+  <main>
+    <section>
+      <h2>Compare strategies</h2>
+      <div class="row">
+        <label>Sample query
+          <select id="sample"></select>
+        </label>
+        <button id="compare" type="button">Run comparison</button>
+        <button id="showDoc" class="secondary" type="button">Toggle document</button>
+      </div>
+      <textarea id="question" placeholder="Question"></textarea>
+      <textarea id="gold" placeholder="Gold answer span (for coverage scoring)" style="margin-top:0.5rem;min-height:56px"></textarea>
+      <p class="note" id="takeaway"></p>
+    </section>
+
+    <section>
+      <h2>Leaderboard</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>strategy</th>
+            <th>gold coverage</th>
+            <th>substring hit</th>
+            <th>chunks</th>
+            <th>avg chars</th>
+            <th>top score</th>
+          </tr>
+        </thead>
+        <tbody id="board"></tbody>
+      </table>
+    </section>
+
+    <div class="grid2">
+      <section>
+        <h2>Inspect chunks</h2>
+        <div class="row">
+          <label>Strategy
+            <select id="strat"></select>
+          </label>
+          <button id="chunkBtn" class="secondary" type="button">Chunk</button>
+        </div>
+        <div id="stats" class="note"></div>
+        <div class="chunks" id="chunks"></div>
+      </section>
+      <section>
+        <h2>Top hits for selected strategy</h2>
+        <pre id="hits">Run comparison, then pick a strategy.</pre>
+      </section>
+    </div>
+
+    <section id="docPanel" style="display:none">
+      <h2>Source document</h2>
+      <pre id="doc"></pre>
+    </section>
+  </main>
+  <script>
+    let lastCompare = null;
+    let samples = [];
+
+    async function init() {
+      const s = await (await fetch("/api/strategies")).json();
+      const sel = document.getElementById("strat");
+      sel.innerHTML = s.strategies.map((x) => `<option value="${x}">${x}</option>`).join("");
+      const doc = await (await fetch("/api/document")).json();
+      document.getElementById("doc").textContent = doc.text;
+      await compare();
+    }
+
+    function fillSamples(list) {
+      samples = list || [];
+      const sel = document.getElementById("sample");
+      sel.innerHTML = samples.map((q, i) =>
+        `<option value="${i}">${q.question}</option>`).join("");
+      sel.onchange = () => {
+        const q = samples[Number(sel.value)];
+        document.getElementById("question").value = q.question;
+        document.getElementById("gold").value = q.gold;
+      };
+      if (samples[0]) {
+        document.getElementById("question").value = samples[0].question;
+        document.getElementById("gold").value = samples[0].gold;
+      }
+    }
+
+    async function compare() {
+      const body = {
+        question: document.getElementById("question").value || null,
+        gold: document.getElementById("gold").value || null,
+        top_k: 3,
+      };
+      const data = await (await fetch("/api/compare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      })).json();
+      lastCompare = data;
+      if (!samples.length) fillSamples(data.sample_queries);
+      document.getElementById("takeaway").textContent = data.takeaway || "";
+      document.getElementById("board").innerHTML = data.leaderboard.map((r) => `
+        <tr data-s="${r.strategy}" style="cursor:pointer">
+          <td><strong>${r.strategy}</strong></td>
+          <td>${(r.best_gold_coverage * 100).toFixed(0)}%</td>
+          <td><span class="pill ${r.gold_substring_hit ? "" : "miss"}">${r.gold_substring_hit}</span></td>
+          <td>${r.chunk_count}</td>
+          <td>${r.avg_chars}</td>
+          <td>${r.top_score}</td>
+        </tr>`).join("");
+      document.querySelectorAll("#board tr").forEach((tr) => {
+        tr.onclick = () => {
+          document.getElementById("strat").value = tr.dataset.s;
+          showStrategy(tr.dataset.s);
+        };
+      });
+      showStrategy(data.leaderboard[0]?.strategy || "recursive");
+    }
+
+    function showStrategy(name) {
+      if (!lastCompare) return;
+      const r = lastCompare.strategies.find((x) => x.strategy === name);
+      if (!r) return;
+      document.getElementById("strat").value = name;
+      document.getElementById("stats").textContent =
+        `${r.stats.count} chunks · avg ${r.stats.avg_chars} chars · min ${r.stats.min_chars} · max ${r.stats.max_chars}`;
+      document.getElementById("chunks").innerHTML = r.chunks.map((c) => `
+        <div class="chunk">
+          <div class="meta">${c.id} · [${c.start}:${c.end}] ${JSON.stringify(c.meta)}</div>
+          ${c.text.replace(/</g, "&lt;")}
+        </div>`).join("");
+      document.getElementById("hits").textContent = JSON.stringify(r.hits, null, 2);
+    }
+
+    document.getElementById("compare").onclick = compare;
+    document.getElementById("chunkBtn").onclick = () => showStrategy(document.getElementById("strat").value);
+    document.getElementById("showDoc").onclick = () => {
+      const el = document.getElementById("docPanel");
+      el.style.display = el.style.display === "none" ? "block" : "none";
+    };
+    init();
+  </script>
+</body>
+</html>
